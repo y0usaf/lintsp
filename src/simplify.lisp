@@ -1,27 +1,5 @@
-;;;; lintsp — SIMPLIFICATION family (strictix parity).
-;;;;
-;;;; Rewrites that are local and mechanical, and a finding only when the rewrite
-;;;; is provably value-preserving in Common Lisp. The traps that kill a naive
-;;;; version, and how each is handled:
-;;;;   - test position is not value position: (not (null x)) is T/NIL, x is x, so
-;;;;     boolean-coercion-in-test fires and fixes ONLY in a test position;
-;;;;   - evaluation count: every rewrite here keeps the same number and order of
-;;;;     evaluations (one -> one, or one -> one);
-;;;;   - copy vs sharing: nothing here replaces a copying operation with an
-;;;;     aliasing one;
-;;;;   - multiple values: PROGN and a spliced WHEN/UNLESS body pass values
-;;;;     through identically, so the rewrites preserve them;
-;;;;   - data vs code: a form inside a QUOTE is data and is never touched;
-;;;;   - name capture: funcall-literal-function and eta-reduction refuse a name
-;;;;     the analysed set defines as a MACRO (a macro call expands, a funcall
-;;;;     calls the macro function - different meanings).
-;;;;
-;;;; One more, found by testing against SBCL and not fixed because the rewrite is
-;;;; simply wrong: (quote (quote x)) - see rule-quote-quote.
 
 (in-package #:lintsp)
-
-;;; --------------------------------------------------------------------- helpers
 
 (defparameter *special-operator-names*
   '("BLOCK" "CATCH" "DECLARE" "EVAL-WHEN" "FLET" "FUNCTION" "GO" "IF" "LABELS"
@@ -95,12 +73,6 @@ node's start to the last node's end."
 (defun call-head-macro-p (name macros)
   (and macros name (gethash name macros)))
 
-;;; --------------------------------------------------- a proposal and its emitter
-;;; One representation feeds both the rule (which emits it) and `fix` (which
-;;; applies its edits), so the finding and the rewrite can never disagree. Each
-;;; proposal is (RULE SEVERITY LINE COL MESSAGE EDITS); EDITS is a list of edit
-;;; structs, empty for a report-only rule.
-
 (defun emit-proposals (proposals model out)
   (dolist (p proposals)
     (emit (make-diagnostic (first p) (second p) (file-model-path model)
@@ -109,12 +81,6 @@ node's start to the last node's end."
 
 (defun proposal-edits (proposals)
   (loop for p in proposals append (sixth p)))
-
-;;; ===================================================================== rule 1
-;;; (progn X) with a single body form is X; (progn (progn A B)) is (progn A B).
-;;; PROGN returns the value(s) of its last form and evaluates each form once, so
-;;; replacing a one-form PROGN by that form is value- and effect-preserving in
-;;; every position, including a top level.
 
 (defun simplify-propose-redundant-progn (model ctx)
   (declare (ignore ctx))
@@ -133,12 +99,6 @@ node's start to the last node's end."
                                          :text (node-text src inner))))
                   out)))))
     (nreverse out)))
-
-;;; ===================================================================== rule 2
-;;; (when C (progn A B)) is (when C A B): the WHEN/UNLESS body is already an
-;;; implicit PROGN, and PROGN passes values through, so splicing its forms into
-;;; the body is value- and effect-preserving. Applies to any PROGN that is a
-;;; direct body form, not only the last one.
 
 (defun simplify-propose-when-progn (model ctx)
   (declare (ignore ctx))
@@ -159,15 +119,6 @@ node's start to the last node's end."
                                              :text (children-span-text src forms))))
                       out)))))))
     (nreverse out)))
-
-;;; ===================================================================== rule 3
-;;; In a TEST position (the test of IF, WHEN or UNLESS) only the truthiness of
-;;; the test matters. (not (null x)) is true exactly when x is non-NIL, so
-;;; (if (not (null x)) a b) is (if x a b); (null x) is true exactly when x is
-;;; NIL, so (if (null x) a b) is (if x b a). NOT fixed in a value position,
-;;; where (not (null x)) returns T or NIL and x returns x - a different value.
-;;; The (null x) branch-swap is done only for the 3-argument IF, where both
-;;; branches exist.
 
 (defun quoted-keyword-node-p (n)
   "N is a literal (QUOTE X) whose X is a keyword."
@@ -222,13 +173,6 @@ node's start to the last node's end."
                                               :start bs :end be :text (node-text src a))))))))))))
       (nreverse out))))
 
-;;; ===================================================================== rule 4
-;;; (funcall #'f a b) is (f a b); (apply #'f (list a b)) is (f a b). The
-;;; arguments are evaluated once, in order, in both spellings. A macro name is
-;;; refused: (m a b) would expand the macro, while (funcall #'m a b) calls the
-;;; macro function directly - different meanings. A non-literal designator
-;;; (funcall g ...) or a non-LIST arg list is refused: the reader cannot prove it.
-
 (defun special-or-macro-p (name macros)
   (and name
        (or (call-head-macro-p name macros)
@@ -246,7 +190,6 @@ node's start to the last node's end."
                (name (function-designator-name fd)))
           (when (and name (not (special-or-macro-p name macros)))
             (cond
-              ;; (funcall #'f a b ...) -> (f a b ...): splice only the head.
               ((string= (node-head node) "FUNCALL")
                (multiple-value-bind (fs e) (node-span src fd)
                  (declare (ignore fs))
@@ -260,7 +203,6 @@ node's start to the last node's end."
                                               :text (concatenate 'string "("
                                                                  (node-text src (second (node-items fd)))))))
                        out)))
-              ;; (apply #'f (list a b)) -> (f a b): only a literal LIST arg list.
               ((and (= (length items) 3) (node-is (third items) "LIST"))
                (let* ((lst (third items))
                       (args (cdr (node-items lst)))
@@ -287,15 +229,6 @@ node's start to the last node's end."
                          out)))))))))
     (nreverse out)))
 
-;;; ===================================================================== rule 5
-;;; (quote (quote x)) - NOT fixed. SBCL, quoted here, settles it:
-;;;   (eval ''xx) => 'XX   (a two-element list)
-;;;   (eval 'xx)  => BOUND-VALUE
-;;;   (equal ...) => NIL
-;;; The inner QUOTE is data; dropping it changes the value from the list
-;;; (QUOTE X) to X. So the rule only reports the doubly-quoted form as a note,
-;;; and never rewrites it.
-
 (defun simplify-propose-quote-quote (model ctx)
   (declare (ignore ctx))
   (let ((out nil))
@@ -312,24 +245,6 @@ drop one quote only if that is what you meant (not auto-fixed: the rewrite is no
                           nil)
                     out))))))
     (nreverse out)))
-
-;;; ===================================================================== rule 6
-;;; (lambda (a b) (f a b)) is #'f, when the parameters are passed positionally,
-;;; unchanged and in order, each used exactly once, the body is exactly one call,
-;;; the lambda list has no &-keywords, and f is neither a parameter nor a macro
-;;; or special operator. Fixed, because the rewrite keeps the same call with the
-;;; same arguments - but ONLY when f is already defined where the reference is
-;;; FORCED. #'f resolves the function at load time; (lambda ...) resolves it when
-;;; the closure is called. So a rewrite whose target is defined later turns a
-;;; deferred lookup into a load-time undefined-function error (the autolith
-;;; regression: handoff.lisp referenced localgroup-handoff--launch at line 52 and
-;;; defined it at 381). The fix therefore applies EXACTLY when the analysed set
-;;; holds a definition of f that provably precedes the reference: same file, the
-;;; defun line before the reference; cross file, earlier in a KNOWN load order.
-;;; When that is not provable - f defined later, f not in the set, or two files
-;;; with no order - the finding is report-only. A lambda in quoted or
-;;; macro-expansion position is already skipped; a TOP-LEVEL lambda is covered by
-;;; the same rule, since only a preceding definition makes #'f safe there too.
 
 (defun function-def-index (models)
   "Hash of function NAME -> list of (PATH LINE), every top-level definition of
@@ -408,11 +323,6 @@ else NIL."
                             out))))))))))
     (nreverse out)))
 
-;;; ===================================================================== rule 7
-;;; (list* a nil) is (cons a nil) is (list a); (list* a b nil) is (list a b).
-;;; The arguments are evaluated once, in order, in both spellings; only the
-;;; final literal NIL is dropped.
-
 (defun simplify-propose-list-star (model ctx)
   (declare (ignore ctx))
   (let ((src (file-model-src model)) (quoted (fm-quoted-nodes model)) (out nil))
@@ -439,8 +349,6 @@ else NIL."
                   out)))))
     (nreverse out)))
 
-;;; ------------------------------------------------------------------ the rules
-
 (defun rule-redundant-progn (model ctx out)
   (emit-proposals (simplify-propose-redundant-progn model ctx) model out))
 
@@ -461,8 +369,6 @@ else NIL."
 
 (defun rule-list-star-nil (model ctx out)
   (emit-proposals (simplify-propose-list-star model ctx) model out))
-
-;;; --------------------------------------------------------------- fix wiring
 
 (defun defmacro-names-of (models)
   "Hash of every macro name a DEFMACRO in MODELS defines. A rule that walks the
@@ -493,10 +399,6 @@ eta guard can prove a cross-file target precedes the reference."
                             (proposal-edits (simplify-propose-eta-reduction m (mc)))
                             (proposal-edits (simplify-propose-list-star m nil))))))
     edits))
-
-;;; --------------------------------------------------------------- rule registry
-;;; One row per rule: scope :file (the rule walks the file's list nodes itself, so
-;;; the quoted-data set is built once per file, not once per node).
 
 (defrule "redundant-progn" :file :note t
   "a (progn X) whose sole body form is X, or a PROGN nested in a PROGN (fixable: PROGN returns its last form's values and evaluates it once, so the replacement is a no-op in every position)")

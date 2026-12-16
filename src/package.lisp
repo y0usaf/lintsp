@@ -1,4 +1,3 @@
-;;;; lintsp — package definition.
 
 (defpackage #:lintsp
   (:use #:cl)

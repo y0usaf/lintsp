@@ -1,13 +1,5 @@
-;;;; lintsp — rules.
-;;;; One registry, two kinds: :node rules see each list form; :file rules see the
-;;;; whole file model plus the cross-file index. No rule mutates global state.
 
 (in-package #:lintsp)
-
-;;; ------------------------------------------------------------ reference walker
-;;; Reference collection prunes declaration contexts (lambda lists, binding
-;;; lists, slot lists) or almost every call site is misread as a reference.
-;;; Quoted data is skipped; backquote/comma atoms count as references.
 
 (defparameter *clause-key-ops*
   '("CASE" "ECASE" "CCASE" "TYPECASE" "ETYPECASE" "HANDLER-CASE" "RESTART-CASE"
@@ -41,9 +33,6 @@ positions are binders, not references; quoted data is not walked."
                    :test #'string=)
           nil)
          ((equal h "DECLARE")
-          ;; (declare (ignore x) (ignorable y)) names a binder, not a use. Walking
-          ;; the names made every correct (declare (ignore p)) look like the body
-          ;; read P — the ignore-then-read false positive (audit §3.8 trap 4).
           (dolist (spec (cdr form))
             (unless (and (consp spec)
                          (member (form-symbol-name (car spec)) '("IGNORE" "IGNORABLE")
@@ -51,7 +40,6 @@ positions are binders, not references; quoted data is not walked."
               (walk-refs spec acc))))
          ((equal h "LOOP") (scan-loop form acc))
          ((member h *clause-key-ops* :test #'string=)
-          ;; operator's subject is code; each clause's key is a literal type/label
           (when (cdr form) (walk-refs (second form) acc))
           (dolist (clause (cddr form))
             (if (consp clause)
@@ -60,31 +48,12 @@ positions are binders, not references; quoted data is not walked."
          (t (when (proper-list-p form) (dolist (x form) (walk-refs x acc)))))))
     ((vectorp form) (loop for i from 0 below (length form) do (walk-refs (aref form i) acc)))
     ((stringp form) nil)
-    ;; A keyword is data, never a variable or function reference. Counting
-    ;; :configuration as a reference to a variable CONFIGURATION (and to a
-    ;; defun CONFIGURATION) is a pure name-collision false positive.
     ((keywordp form) nil)
     ((symbolp form) (push (symbol-name form) (car acc)))
     #+sbcl
-    ;; SBCL's reader leaves ,x / ,@x inside a backquote as an SB-IMPL::COMMA
-    ;; struct, not a cons, so a plain datum walk never sees the unquoted form.
-    ;; Without this, every macro parameter used only inside a backquote is
-    ;; reported unused (audit §4 trap 1).
     ((typep form 'sb-impl::comma) (walk-refs (sb-impl::comma-expr form) acc))
     (t nil))
   acc)
-
-;;; ------------------------------------------------- variable-namespace refs
-;;; Common Lisp has separate variable and function namespaces: the head of a
-;;; call form names a FUNCTION, never a variable. WALK-REFS is deliberately
-;;; namespace-blind (the reference index and forward-reference want every name),
-;;; but a declaration is about VARIABLES, so "does the body read X" must ask the
-;;; variable namespace only. Otherwise a correct
-;;;   (multiple-value-bind (format ...) ... (declare (ignore format)) (format nil ...))
-;;; looks like a read of FORMAT when it is a call to cl:format. This walker
-;;; counts a symbol only in a variable position: the operator of a form is
-;;; skipped, function-definer lambda lists are binders, declarations are not
-;;; reads, and quoted data is not walked.
 
 (defun walk-var-refs (form acc)
   "Push every variable-position symbol name in FORM onto ACC."
@@ -96,7 +65,6 @@ positions are binders, not references; quoted data is not walked."
          ((equal h "DECLARE") nil)
          ((member h *function-definers* :test #'string=) (scan-function-var-refs form acc))
          ((member h '("FLET" "LABELS" "MACROLET") :test #'string=) (scan-flet-var-refs form acc))
-         ;; the binding list is binders; only the value forms are reads
          ((member h '("MULTIPLE-VALUE-BIND" "DESTRUCTURING-BIND") :test #'string=)
           (dolist (x (cddr form)) (walk-var-refs x acc)))
          ((member h '("DEFTYPE" "DEFPACKAGE" "IN-PACKAGE" "DECLAIM" "DEFINE-SYMBOL-MACRO")
@@ -104,7 +72,6 @@ positions are binders, not references; quoted data is not walked."
           nil)
          ((member h '("DEFVAR" "DEFPARAMETER" "DEFCONSTANT") :test #'string=)
           (dolist (x (cddr form)) (walk-var-refs x acc)))
-         ;; the operator is a function; its arguments are variable positions
          (t (when (proper-list-p form)
               (dolist (x (cdr form)) (walk-var-refs x acc)))))))
     ((vectorp form) (loop for i from 0 below (length form) do (walk-var-refs (aref form i) acc)))
@@ -146,7 +113,6 @@ then treats the body's binders as references — the bug behind every
 '(lambda (x) (declare (ignore x)))' false positive."
   (let* ((h (and (symbolp (car form)) (symbol-name (car form))))
          (rest (if (and h (string= h "LAMBDA")) (cdr form) (cddr form))))
-    ;; skip defmethod-style qualifiers (non-list, non-nil atoms)
     (loop while (and rest (atom (first rest)) (first rest) (> (length rest) 1))
           do (pop rest))
     (let ((ll (first rest)) (body (rest rest)))
@@ -219,12 +185,6 @@ contained: a single odd form must not abort a whole run."
       (error () nil))
     (nreverse (car box))))
 
-;;; A symbol inside QUOTE data is not a call site, but a dispatch table selects
-;;; on it all the same ('(("x" . handler) ...) through ASSOC and FUNCALL), and a
-;;; reader cannot tell the two apart. DEAD-DEFINITION counts such names as
-;;; mentions: a definition whose name appears anywhere, even quoted, is kept
-;;; alive. Keywords are excluded — a keyword never names a definition.
-
 (defun quoted-names (form acc)
   "Push every non-keyword symbol name inside a QUOTE datum in FORM onto ACC."
   (cond
@@ -247,8 +207,6 @@ contained: a single odd form must not abort a whole run."
   (let ((box (list nil)))
     (handler-case (quoted-names (node-form node) box) (error () nil))
     (first box)))
-
-;;; ------------------------------------------------------------------ definitions
 
 (defparameter *definer-heads*
   '("DEFUN" "DEFMACRO" "DEFGENERIC" "DEFMETHOD" "DEFVAR" "DEFPARAMETER"
@@ -320,21 +278,21 @@ contained: a single odd form must not abort a whole run."
                              :test #'string=))
       (return-from struct-generated-names nil))
     (setf conc (concatenate 'string name "-"))
-    (when (consp named)                       ; options may sit beside the name
+    (when (consp named)
       (dolist (o (cdr named))
         (setf conc (option-conc-name o conc))
         (setf constructed (or constructed (option-constructor o out)))
         (setf predicated (or predicated (option-predicate o name out)))))
     (let ((rest (cddr form)))
-      (when (and rest (stringp (first rest))) (pop rest))    ; real docstring only
+      (when (and rest (stringp (first rest))) (pop rest))
       (dolist (x rest)
         (cond
-          ((and (symbolp x) (not (keywordp x)))              ; slot as an atom
+          ((and (symbolp x) (not (keywordp x)))
            (push (cons (concatenate 'string conc (symbol-name x)) "slot") out))
           ((and (consp x) (symbolp (car x)) (not (keywordp (car x))))
            (push (cons (concatenate 'string conc (symbol-name (car x))) "slot") out)
            (dolist (o (cdr x)) (accessor-option o out)))
-          ((consp x)                                        ; a struct option
+          ((consp x)
            (setf conc (option-conc-name x conc))
            (setf constructed (or constructed (option-constructor x out)))
            (setf predicated (or predicated (option-predicate x name out)))
@@ -364,8 +322,6 @@ contained: a single odd form must not abort a whole run."
         (rec (node-form n))))
     out))
 
-;;; ============================================================ the rule registry
-
 (defstruct rule name scope severity default description)
 (defvar *rules* nil)
 
@@ -382,21 +338,19 @@ collector is a mutable box."
      (push r *rules*)
      r))
 
-;;; --------------------------------------------------------------------- context
-
 (defstruct ctx
-  files                       ; list of file-model, in load order
-  index                       ; hash name -> integer ref count
-  defs                        ; hash name -> list of (kind path line)
-  exports                     ; hash name -> t
-  order                       ; hash path -> integer, or NIL when order unknown
-  order-source                ; description string
+  files
+  index
+  defs
+  exports
+  order
+  order-source
   root-prefix
   allow-definitions allow-symbols specials
-  macros                      ; hash name -> T for every DEFMACRO in the set
-  fn-defs                     ; hash function name -> ((path line) ...), in file order
-  mentions                    ; hash name -> T for names inside QUOTE data
-  package-exports             ; hash package name -> hash of its :export names
+  macros
+  fn-defs
+  mentions
+  package-exports
   defindex
   long-lines deep-depth)
 
@@ -412,8 +366,6 @@ enough to keep a definition alive. NIL slot (fix-time contexts) means nothing
 is mentioned."
   (and (ctx-mentions ctx)
        (gethash (string-upcase name) (ctx-mentions ctx))))
-
-;;; ------------------------------------------------------------------ node rules
 
 (defun rule-optional-and-key (node model ctx out)
   (declare (ignore ctx))
@@ -479,14 +431,6 @@ list on every call; accumulate and NREVERSE once"
                                              (string-downcase h) place place))
                     out))))))))
 
-;;; --------------------------------------- perf: copies and walks of a sequence
-;;; Both rules below encode a CLHS complexity fact, not a measurement: each
-;;; names an operation that copies or walks its whole sequence argument, so a
-;;; form that runs it repeatedly over an accumulator is quadratic by
-;;; construction. Neither asserts that the program is slow. Like quadratic-append
-;;; above they are report-only (fix.lisp:12-15): reordering an accumulation or
-;;; replacing an index walk is a design decision, not a text splice.
-
 (defun quoted-name-p (form name)
   "FORM is the literal (QUOTE NAME), e.g. the 'STRING type argument of
 CONCATENATE. Symbols are read into a private package, so the printed name is
@@ -509,8 +453,6 @@ not a literal (list ...) - that shape is quadratic-append's."
             (when (and (symbolp place) (consp value) (symbolp (car value)))
               (let ((vh (symbol-name (car value))))
                 (cond
-                  ;; CONCATENATE allocates a fresh sequence and copies every
-                  ;; argument, so the accumulator is copied in full per call.
                   ((and (string= vh "CONCATENATE") (consp (cdddr value))
                         (quoted-name-p (second value) "STRING")
                         (eq (third value) place))
@@ -518,8 +460,6 @@ not a literal (list ...) - that shape is quadratic-append's."
 accumulated string on every call (CLHS CONCATENATE copies each argument); growing it in a loop ~
 is quadratic - accumulate into a string stream and call GET-OUTPUT-STREAM-STRING once"
                                      (string-downcase h) place place)))
-                  ;; APPEND copies every argument but the last, so the
-                  ;; accumulator is copied in full per call.
                   ((and (string= vh "APPEND") (consp (cddr value))
                         (eq (second value) place)
                         (not (and (consp (third value))
@@ -534,13 +474,6 @@ quadratic - accumulate and NREVERSE once"
                                          (file-model-path model) (node-line node) (node-col node)
                                          msg)
                         out))))))))))
-
-;;; -------------------------------------------------- perf: NTH-indexed list walk
-;;; The list-ness is read off the form: NTH, MEMBER and TAILP are defined only
-;;; for lists (CLHS), so a call proves its sequence argument is a list with no
-;;; type knowledge and no binding model. LENGTH alone could not be classified -
-;;; it is constant on a vector and linear on a list - so it is never the key;
-;;; it is only believed when one of the list-only calls names the same sequence.
 
 (defparameter *list-only-index-ops* '("NTH" "MEMBER" "TAILP")
   "List-only operators whose second argument is therefore proven a list by the
@@ -652,8 +585,6 @@ O(n^2) unless it exits early, so use DOLIST/MAPCAR or hold the remaining tail in
                                                hit hit hit))
                       out)))))))))
 
-;;; ------------------------------------------------------------------ file rules
-
 (defun rule-ignore-then-read (model ctx out)
   (declare (ignore ctx))
   (dolist (node (fm-list-nodes model))
@@ -665,16 +596,6 @@ O(n^2) unless it exits early, so use DOLIST/MAPCAR or hold the remaining tail in
               (when (node-sym-name s)
                 (push (cons (node-sym-name s) (or (node-line s) (node-line node))) ignored)))))
         (when ignored
-          ;; A (declare (ignore x)) governs exactly the forms that follow it in
-          ;; its immediate enclosing list. That is the precise scope: the
-          ;; enclosing DEFUN would also see a use of x in a sibling nested
-          ;; function, and a HANDLER-CASE would see one in another clause that
-          ;; binds its own x. Both were residual false positives; reading only
-          ;; the following siblings removes them while still catching a real
-          ;; read of an ignored name. The reads are collected with
-          ;; WALK-VAR-REFS, not WALK-REFS: CL has separate variable and function
-          ;; namespaces, so (format nil ...) is the FUNCTION cl:format and does
-          ;; not read a variable named FORMAT.
           (let ((body-refs (sibling-body-refs node (fm-list-nodes model))))
             (dolist (pair ignored)
               (when (member (car pair) body-refs :test #'string=)
@@ -721,8 +642,6 @@ body form (a DECLARE or LET) as the lambda list."
   (declare (ignore ctx))
   (dolist (node (fm-list-nodes model))
     (when (and (member (node-head node) *function-definers* :test #'string=)
-               ;; A DEFGENERIC has no body: its lambda list is a signature whose
-               ;; parameters are supplied by methods, so none can be "read".
                (not (string= (node-head node) "DEFGENERIC")))
       (let* ((form (node-form node))
              (h (node-head node))
@@ -735,8 +654,6 @@ body form (a DECLARE or LET) as the lambda list."
               (declared-ignore (list nil)))
           (dolist (b body)
             (collect-ignores b declared-ignore))
-          ;; A bodyless definer (DEFGENERIC, or a stub) has nothing to reference
-          ;; the parameters with; reporting them is pure noise.
           (when (and body (proper-list-p ll))
             (dolist (p (lambda-list-binders ll))
               (let ((name (car p)))
@@ -774,7 +691,6 @@ body form (a DECLARE or LET) as the lambda list."
             (let ((refs (make-hash-table :test #'equal)))
               (dolist (b body) (dolist (n (refs-of b))
                                  (incf (gethash n refs 0))))
-              ;; let* / do* sibling initialisers may reference earlier binders
               (when (member h '("LET*" "DO*") :test #'string=)
                 (dolist (b (if (member h '("DO" "DO*") :test #'string=)
                                (second (node-form node))
@@ -830,7 +746,7 @@ binder; a (var init) pair binds only VAR; (var init supplied-p) binds both."
              (push (cons n nil) out))))
         ((consp x)
          (cond ((symbolp (first x)) (push (cons (symbol-name (first x)) nil) out))
-               ((consp (first x))             ; ((:keyword var) init)
+               ((consp (first x))
                 (when (symbolp (second (first x)))
                   (push (cons (symbol-name (second (first x))) nil) out))))
          (when (and (cddr x) (symbolp (third x)))
@@ -841,7 +757,7 @@ binder; a (var init) pair binds only VAR; (var init supplied-p) binds both."
   (let ((out nil))
     (when (proper-list-p binds)
       (dolist (b binds)
-        (cond ((symbolp b) (push (symbol-name b) out))   ; dolist/do special forms
+        (cond ((symbolp b) (push (symbol-name b) out))
               ((consp b) (let ((n (form-symbol-name (first b))))
                            (when (and n (not (keywordp (first b)))) (push n out)))))))
     (nreverse out)))
@@ -860,14 +776,6 @@ every '&OPTIONAL' / '&REST' is reported as an unused binding."
       (rec vars))
     (nreverse out)))
 
-;;; ------------------------------------------------------- load-order comparison
-;;; A file whose position is not known (no --order, no .asd :components, no
-;;; literal loader list) has no load position: the driver's alphabetical
-;;; fallback order is NOT a load order. Comparing two such files turns every
-;;; cross-file reference into a phantom "used before its definition". So a rule
-;;; asks BEFORE-IN-LOAD-ORDER-P, which answers NIL — "cannot prove" — rather
-;;; than guessing from the sort order.
-
 (defun file-load-index (ctx path)
   "Load position of PATH, or NIL when its order is unknown."
   (gethash (namestring (or (ignore-errors (truename path)) path)) (ctx-order ctx)))
@@ -883,15 +791,9 @@ by line, or a known load order by position. NIL when the order is unprovable."
   "A structure's generated accessor used before the DEFSTRUCT that defines it —
 the inline-loss defect. Same-file uses always; cross-file uses only when the
 load order is actually known (audit §3.2, §5)."
-  ;; Cross-file, so it runs once for the whole set rather than once per file.
   (unless (eq model (first (ctx-files ctx))) (return-from rule-defstruct-after-use nil))
   (let ((gen (make-hash-table :test #'equal))
         (defspans nil))
-    ;; Spans of every DEFSTRUCT-family form, tagged with its file: node offsets
-    ;; are relative to their own source, so a span from one file must never be
-    ;; matched against a node in another. A slot list or slot option inside one
-    ;; is declaration syntax, never an accessor call site; reading its head as a
-    ;; call is how the slot trap (audit §3.8 trap 4) produced phantom uses.
     (loop for m in (ctx-files ctx) do
       (dolist (node (top-level-forms (file-model-nodes m)))
         (let ((form (node-form node)))
@@ -899,8 +801,6 @@ load order is actually known (audit §3.2, §5)."
                      (member (symbol-name (car form))
                              '("DEFSTRUCT" "DEFCLASS" "DEFINE-CONDITION") :test #'string=))
             (push (list (file-model-path m) (node-start node) (node-end node)) defspans)))))
-    ;; Every generated name across the analysed set, with the file and line of
-    ;; its first definition in load order.
     (loop for m in (ctx-files ctx) do
       (dolist (node (top-level-forms (file-model-nodes m)))
         (let ((form (node-form node)))
@@ -917,9 +817,6 @@ load order is actually known (audit §3.2, §5)."
         (dolist (node (fm-list-nodes m))
           (let ((h (node-head node)))
             (when (and h (>= (length h) 4)
-                       ;; Quoted data and keyword-headed clauses are data, not
-                       ;; calls: a (:viewer-exit-text ...) case clause is not a
-                       ;; read of the VIEWER-EXIT-TEXT slot accessor.
                        (not (gethash node quoted))
                        (not (keywordp (car (node-form node))))
                        (not (loop for (sp sp-s sp-e) in defspans
@@ -1043,7 +940,7 @@ regression."
           (let* ((raw (node-raw node))
                  (pos (and (stringp raw) (position #\: raw))))
             (when (and pos (plusp pos)
-                       (not (char= (char raw (1+ pos)) #\:)))   ; not PKG::SYM
+                       (not (char= (char raw (1+ pos)) #\:)))
               (let* ((pkg (string-upcase (subseq raw 0 pos)))
                      (sym (string-upcase (subseq raw (1+ pos))))
                      (exports (gethash pkg table)))
@@ -1096,11 +993,6 @@ is rebindable" name))
                                      '("DEFUN" "DEFMACRO" "DEFMETHOD") :test #'string=))
                  (top-level-forms (file-model-nodes model))))
 
-;;; LONG-FUNCTION and DEEP-NESTING are separate rules but map to one function in
-;;; the registry, so a single function that emitted both ran twice and emitted
-;;; every finding twice. One function per rule: one emission, and --disable on
-;;; one name no longer drags the other's findings along with it.
-
 (defun rule-long-function (model ctx out)
   "Overlong function bodies — a note, not a defect."
   (dolist (node (top-level-function-nodes model))
@@ -1144,12 +1036,9 @@ is rebindable" name))
            m))
         (t d)))
 
-;;; ------------------------------------------------------------- cross-file rules
-
 (defun rule-dead-definition (model ctx out)
   "A top-level definition referenced nowhere in the analysed files. Sits near
 name-dispatched handlers by design, so --allow-definition exists."
-  ;; Cross-file: run once for the whole set, not once per file.
   (unless (eq model (first (ctx-files ctx))) (return-from rule-dead-definition nil))
   (dolist (m (ctx-files ctx))
     (dolist (node (top-level-forms (file-model-nodes m)))
@@ -1169,9 +1058,8 @@ delete it, or --allow-definition it if a name-dispatched handler reaches it"
                 out))))))
 
 (defun rule-duplicated-literal-table (model ctx out)
-  ;; Cross-file: run once for the whole set, not once per file.
   (unless (eq model (first (ctx-files ctx))) (return-from rule-duplicated-literal-table nil))
-  (let ((tables nil))                   ; (path file-index line symbols)
+  (let ((tables nil))
     (loop for m in (ctx-files ctx) for idx from 0 do
       (dolist (node (fm-list-nodes m))
         (when (and (node-is node "QUOTE") (node-aligned node))
@@ -1192,8 +1080,6 @@ delete it, or --allow-definition it if a name-dispatched handler reaches it"
                  (path-a (first a)) (path-b (first b))
                  (line-a (third a)) (line-b (third b))
                  (sa (fourth a)) (sb (fourth b)))
-            ;; Arrays are in load order; compare by (file-index, line). Ordering
-            ;; two different files by their line numbers has no meaning.
             (when (or (< (second a) (second b))
                       (and (= (second a) (second b)) (< line-a line-b)))
               (let ((seta (remove-duplicates sa :test #'string=))
@@ -1261,7 +1147,6 @@ reference silently becomes a new global). Cross-file claims are made only when
 the load order is actually known — otherwise a name defined in another
 unordered file (a test framework's CHECK, say) is not a forward reference at
 all. Emitted at most once per (name, file)."
-  ;; Cross-file: run once for the whole set.
   (unless (eq model (first (ctx-files ctx))) (return-from rule-forward-reference nil))
   (let ((defined (definition-index ctx))
         (seen (make-hash-table :test #'equal)))
@@ -1285,8 +1170,6 @@ defined (later in load order)" name))
 
 (defun node-line-end (node)
   (or (node-end-line node) (node-line node)))
-
-;;; ------------------------------------------------------------------- the list
 
 (defrule "optional-and-key" :node :warning t
   "a lambda list containing both &OPTIONAL and &KEY (not auto-fixed: splitting it is an API change)")

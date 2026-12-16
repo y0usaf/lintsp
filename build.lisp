@@ -1,6 +1,3 @@
-;;;; Build an executable image. Run from the source directory:
-;;;;   sbcl --non-interactive --load build.lisp
-;;;; Produces ./lintsp, a single binary (strictix shape: one thing that runs).
 
 (require :asdf)
 
@@ -16,8 +13,6 @@
 
 (format t "~&lintsp: system loaded~%")
 
-;; Resolve RUN at run time: a package-qualified reference here would have to be
-;; read before LINTSP exists, which is a reader error.
 (defvar *entry*
   (let ((run (find-symbol "RUN" "LINTSP")))
     (unless run (error "LINTSP:RUN is missing after loading the system"))

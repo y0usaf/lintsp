@@ -1,6 +1,3 @@
-;;;; lintsp — reader-only Common Lisp linter.
-;;;; Front end: parse each file with the host reader, capturing source offsets.
-;;;; No evaluation, no compilation, no third-party dependencies.
 
 (in-package #:lintsp)
 
@@ -10,22 +7,13 @@
   (make-diag :rule rule :severity severity :path path :line line :col col
              :message message))
 
-;;; A text splice for `fix`. Defined here, before the rule modules that build
-;;; edits, so those modules compile without an undefined-function style warning.
-;;; START/END are absolute character offsets into the file; an empty TEXT is a
-;;; deletion, widened over the whitespace it leaves behind.
 (defstruct edit path line rule start end text)
 
-;;; A rewrite the fix engine REFUSED because it could not be proved safe. The
-;;; fix prints these (report-only) so a refusal is visible and counted, never
-;;; silent: `unix` — fail loudly, never silently default to a guess.
 (defvar *fix-refusals* nil
   "Bound by `fix` to a box of (PATH LINE RULE REASON) refusals; NIL elsewhere.")
 
 (defun record-fix-refusal (path line rule reason)
   (when *fix-refusals* (push (list path line rule reason) (car *fix-refusals*))))
-
-;;; ------------------------------------------------------------------- positions
 
 (defvar *line-index* (make-hash-table :test 'eq)
   "Memo of a source string's line-start offsets. LINE-COL is called for every
@@ -45,7 +33,6 @@ node, so recomputing by scanning from offset 0 makes parsing quadratic.")
   "Return (values line col) 1-based for character offset POS in SRC."
   (let* ((starts (line-starts src))
          (lo 0) (hi (1- (length starts))))
-    ;; rightmost line-start <= pos
     (loop while (< lo hi) do
       (let ((mid (floor (+ lo hi 1) 2)))
         (if (<= (aref starts mid) pos) (setf lo mid) (setf hi (1- mid)))))
@@ -62,16 +49,14 @@ node, so recomputing by scanning from offset 0 makes parsing quadratic.")
       (let ((end (position #\Newline src :start start)))
         (subseq src start (or end (length src)))))))
 
-;;; ------------------------------------------------------------------------ node
-
 (defstruct (node (:constructor %make-node))
-  raw       ; source substring of the whole datum
-  kind      ; :list :string :symbol :atom
-  form      ; the parsed datum
-  start end ; char offsets [start,end)
+  raw
+  kind
+  form
+  start end
   line col end-line
-  items     ; child nodes, aligned element-for-element when ALIGNED
-  aligned)  ; T when ITEMS lines up with (elements of FORM)
+  items
+  aligned)
 
 (defun proper-list-p (x)
   "True only for a proper list. LISTP is true for a dotted list too, and a
@@ -116,8 +101,6 @@ or :opaque. OFFSET is relative to I."
        (if (and (< (1+ i) end) (char= (char src (1+ i)) #\@))
            (values :quote 2) (values :quote 1)))
       (t (values :opaque 0)))))
-
-;;; ------------------------------------------------------------------ trivia scan
 
 (defun skip-trivia (src i &optional end)
   "Advance past whitespace, ; comments and #| |# blocks. Returns an index."
@@ -166,7 +149,7 @@ Used only to find package prefixes without tripping over strings/comments."
            (setf (char out i) #\#) (incf i) (setf (char out i) #\\) (incf i)
            (when (< i n)
              (if (member (char src i) '(#\( #\) #\" #\' #\` #\, #\; #\Space #\Tab #\Newline))
-                 (incf i)              ; single-char literal such as #\( — not a paren
+                 (incf i)
                  (loop while (and (< i n)
                                   (not (member (char src i)
                                                '(#\( #\) #\" #\; #\Space #\Tab #\Newline
@@ -175,16 +158,10 @@ Used only to find package prefixes without tripping over strings/comments."
           (t (setf (char out i) c) (incf i)))))
     out))
 
-;;; ------------------------------------------------------------------- the reader
-
 (defvar *read-package* nil)
 
 (defvar *source-readtable*
   (let ((rt (copy-readtable nil)))
-    ;; #.X evaluates X while reading; a linter never runs the file's code, so
-    ;; *READ-EVAL* stays NIL and this dispatch reads X as data under QUOTE
-    ;; instead. The enclosing form survives, and X's names still reach the
-    ;; quoted-mention index (CASE keys are a common #. site).
     (set-dispatch-macro-character
      #\# #\. (lambda (s c n)
                (declare (ignore c n))
@@ -219,7 +196,6 @@ signals a reader error and loses the whole form."
                              (not (string= name ":")))
                     (let ((pkg (ensure-package name)))
                       (when (and pkg (not double))
-                        ;; single colon: the symbol must be external
                         (let ((kk k))
                           (loop while (and (< kk n) (package-name-char-p (char s kk))) do (incf kk))
                           (when (> kk k)
@@ -248,13 +224,6 @@ whitespace; fall back to END-1."
       (multiple-value-bind (el ec) (line-col src end)
         (declare (ignore ec))
         (%make-node
-         ;; RAW is kept only where a rule actually reads it. Copying the source
-         ;; text of every list would duplicate each form once per nesting level,
-         ;; which is what exhausts the heap on a large tree. The reader consumes
-         ;; one delimiter past a symbol (a space, or a newline at end of line),
-         ;; so trim it: otherwise a symbol whose definition line ends in a
-         ;; newline carries that newline into a diagnostic message and splits
-         ;; the message across two output lines.
          :raw (if (member kind '(:symbol :string))
                   (string-right-trim '(#\Space #\Tab #\Newline #\Return
                                        #\Page #\Linefeed)
@@ -369,8 +338,6 @@ diagnostics for the rest."
           if i do (setf start (1+ i)) else do (return))
     (nreverse out)))
 
-;;; ---------------------------------------------------------------------- files
-
 (defun directory-pathname-p (p)
   (and (null (pathname-name p)) (null (pathname-type p))))
 
@@ -402,8 +369,6 @@ a slash globs the whole path. * and ? are wildcards in either case."
   (let ((comps (remove "" (uiop:split-string namestring :separator "/") :test #'string=)))
     (some (lambda (pat)
             (if (find #\/ pat)
-                ;; a slash pattern is matched at any depth, like .gitignore:
-                ;; `src/foo.lisp` and `*/src/foo.lisp` both hit /a/b/src/foo.lisp
                 (or (glob-match-p pat namestring)
                     (glob-match-p (concatenate 'string "*" pat) namestring))
                 (some (lambda (c) (glob-match-p pat c)) comps)))
@@ -468,10 +433,6 @@ editor can resolve.")
              (string= *root-prefix* abs :end2 (length *root-prefix*)))
         (subseq abs (length *root-prefix*))
         abs)))
-
-;;; ------------------------------------------------------------------- file model
-
-;;; ---------------------------------------------------------------- node walkers
 
 (defun all-nodes (nodes)
   "Every node reachable from the top-level NODES, including atoms."

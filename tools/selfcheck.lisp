@@ -1,12 +1,3 @@
-;;;; selfcheck.lisp — read lintsp's own sources with its own reader and report
-;;;; any top-level form that looks wrong: a file that does not read cleanly, or a
-;;;; form whose span is implausibly long (the signature of a missing close paren
-;;;; swallowing the forms that follow it).
-;;;;
-;;;;   sbcl --non-interactive --load src/package.lisp --load src/core.lisp \
-;;;;        --load tools/selfcheck.lisp
-;;;;
-;;;; Exits 1 when it finds something, 0 when clean.
 
 (load "src/package.lisp")
 (load "src/core.lisp")

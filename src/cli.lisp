@@ -1,8 +1,5 @@
-;;;; lintsp — command line, semantic model construction, output.
 
 (in-package #:lintsp)
-
-;;; ------------------------------------------------------------------- arg parse
 
 (defstruct opts
   command paths enable disable format
@@ -26,8 +23,6 @@
                        :allow-definitions nil :allow-symbols nil
                        :long-lines 80 :deep-depth 10)))
     (when (zerop n) (usage-error "no command"))
-    ;; SBCL passes a literal "--" through when the image is run as
-    ;; `sbcl --load ... -- check ...`; ignore it.
     (when (and (>= n 2) (string= (aref args 0) "--")) (setf i 1))
     (setf (opts-command o) (aref args i))
     (incf i)
@@ -58,13 +53,9 @@
     (setf (opts-enable o) (nreverse (opts-enable o)))
     (setf (opts-disable o) (nreverse (opts-disable o)))
     (setf (opts-exclude o) (nreverse (opts-exclude o)))
-    ;; Relative paths need one root to be relative to; anything else is a
-    ;; request the tool cannot honour, so fail on it rather than guess.
     (when (and (opts-relative o) (cdr (opts-paths o)))
       (usage-error "--relative needs exactly one root, got ~D" (length (opts-paths o))))
     o))
-
-;;; ---------------------------------------------------------------- exclusions
 
 (defun read-ignore-file (path)
   "Patterns in a .lintspignore at PATH, or NIL when there is none. A blank
@@ -88,14 +79,6 @@ analysed path."
 
 (defun exclude-patterns (o)
   (append *default-excludes* (opts-exclude o) (ignore-file-patterns (opts-paths o))))
-
-;;; --------------------------------------------------------------- .lintsprc
-;;; A line-oriented table, one directive per line, whitespace-separated:
-;;;   enable RULE / disable RULE            select policy rules
-;;;   threshold RULE N                      tune a numeric threshold
-;;;   opt-out RULE GLOB [GLOB...]           a path a row skips
-;;; Read from the current directory and beside each analysed path, like
-;;; .lintspignore. It overrides the HOUSE-POLICY table without editing it.
 
 (defun read-rc-file (path)
   "Token lists of a .lintsprc at PATH, or NIL. A blank line or one whose first
@@ -133,8 +116,6 @@ threshold and opt-out land in *policy-settings*. Returns O."
                    (append (rest rest) (gethash name (policy-settings-optout s))))))
           (t nil)))))
   o)
-
-;;; ------------------------------------------------------------------ model build
 
 (defun file-package (nodes)
   "The package named by a top-level (in-package ...), else NIL."
@@ -191,8 +172,6 @@ threshold and opt-out land in *policy-settings*. Returns O."
               :allow-definitions (opts-allow-definitions o)
               :allow-symbols (opts-allow-symbols o)
               :long-lines (opts-long-lines o) :deep-depth (opts-deep-depth o))))
-
-;;; ---------------------------------------------------------------- rule running
 
 (defun enabled-rules (o)
   (let ((out nil))
@@ -259,8 +238,6 @@ reported and skipped, never allowed to abort the run."
     ("eta-reduction" . rule-eta-reduction)
     ("list-star-nil" . rule-list-star-nil)))
 
-;; The HOUSE-POLICY rules are dispatched generically through the table: one
-;; closure per row, so a new convention is a table row, not a new rule function.
 (dolist (row *house-policy*)
   (push (cons (getf row :name)
               (let ((name (getf row :name)))
@@ -269,8 +246,6 @@ reported and skipped, never allowed to abort the run."
 
 (defun rule-fn (rule)
   (cdr (assoc (rule-name rule) *rule-fns* :test #'string=)))
-
-;;; ---------------------------------------------------------------------- output
 
 (defun common-prefix (files)
   "Longest common directory prefix (ending in /) of FILES."
@@ -324,8 +299,6 @@ reported and skipped, never allowed to abort the run."
   (format t "],\"summary\":{\"findings\":~D,\"files\":~D,\"excluded\":~D,\"symlinks_skipped\":~D,\"order\":\"~A\"}}~%"
           (length diags) files-scanned excluded outside
           (if ordered-p (or order-source "discovered") "unknown")))
-
-;;; ------------------------------------------------------------------- commands
 
 (defun dedupe-diags (diags)
   "Collapse exact duplicates — same path, line, col, rule and message — keeping
@@ -382,9 +355,6 @@ occurrence of a name inside a single top-level form."
               (uiop-exit (if diags 1 0)))))))))
 
 (defun run (argv)
-  ;; SBCL ignores SIGPIPE by default, so `lintsp check ... | head` dies with a
-  ;; BROKEN-PIPE backtrace on stderr instead of exiting. Restore the default
-  ;; action: the failed write kills the process, quietly, as a consumer expects.
   #+sbcl
   (ignore-errors (sb-sys:enable-interrupt sb-unix:sigpipe :default))
   (handler-case

@@ -1,13 +1,3 @@
-;;;; lintsp — load-order discovery.
-;;;; Order comes from (1) an explicit --order file, or (2) a discovered source:
-;;;; an .asd's dependency-resolved component order, or a slope-style literal list
-;;;; of "*.lisp" strings handed to a loader.
-;;;; A discovered order is used only when it is the ONLY source and the analysed
-;;;; set has one root. More than one root, or more than one source that
-;;;; disagrees, or no source at all, means the order is not known: taking one
-;;;; project's list and applying it to every other project turns every cross-file
-;;;; rule into a guess. When the order is not known the hash is empty and rules
-;;;; confine themselves to same-file cases, saying so in the summary.
 
 (in-package #:lintsp)
 
@@ -30,14 +20,6 @@ order. This is how a project that has no .asd spells its load order."
                    (dolist (c (node-items n)) (rec c)))))
         (dolist (n nodes) (rec n))))
     (nreverse out)))
-
-;;; ------------------------------------------------------------ .asd components
-;;; The :components lists of one .asd name several systems, and a system's place
-;;; in the load order is decided by its :depends-on graph, not by its position in
-;;; the file. Reading the file top to bottom and concatenating every (:file ...)
-;;; is what put ekko's src/geometry AFTER src/client even though ekko/client's
-;;; system depends on ekko/scene: a flattened order where the dependency order is
-;;; what matters. The systems are topologically sorted instead.
 
 (defun component-files (v)
   "Relative file names declared by an ASDF :components list V, in order.
@@ -101,8 +83,6 @@ An ASDF :file component omits the .lisp type, so try that too."
            (key (namestring (or (ignore-errors (truename tp)) tp))))
       (unless (gethash key order)
         (setf (gethash key order) (hash-table-count order))))))
-
-;;; ------------------------------------------------------------------ discovery
 
 (defun order-keys (h)
   "Keys of H, sorted by their assigned load position."
@@ -176,7 +156,6 @@ found. An explicit --order is always taken as the order."
   (let ((candidates (discover-orders files asd-files)))
     (cond
       ((null candidates) (values (make-hash-table :test #'equal) nil))
-      ;; One project's load list applied to another project is not an order.
       ((> root-count 1) (values (make-hash-table :test #'equal) nil))
       ((loop for (x . hx) in candidates
              thereis (loop for (y . hy) in candidates

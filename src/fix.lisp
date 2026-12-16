@@ -1,31 +1,7 @@
-;;;; lintsp — `fix`: apply the rewrites that are provably safe and local.
-;;;;
-;;;; A fix is proposed only when it is (a) local to the analysed source, (b)
-;;;; provable from what the reader sees, and (c) semantically a no-op or an
-;;;; explicit two-site change. Anything the reader cannot prove — a reordering,
-;;;; an API decision, a name-dispatched handler, a policy — is left alone, and
-;;;; the rule says so in its own description.
-;;;;
-;;;; Text splices are collected, an edit that overlaps one already accepted in
-;;;; the same pass is refused rather than reordered, the rest are applied, and
-;;;; the whole thing re-runs to a fixpoint. --dry-run prints and writes nothing.
-;;;;
-;;;; Deliberately not auto-fixed, each for a reason the rule's own description
-;;;; carries: quadratic-append (the rewrite reorders or needs an nreverse at the
-;;;; use site), dead-definition (name-dispatched handlers), optional-and-key and
-;;;; long-function / deep-nesting (API and design changes), duplicated-literal-
-;;;; table (which side is right is a judgement), defstruct-after-use (structural:
-;;;; reordering or an .asd edit), defparameter-named-like-constant (a project
-;;;; policy). reader-error is not a rule at all — the host reader refused the
-;;;; form, so there is nothing read to rewrite.
 
 (in-package #:lintsp)
 
-;;; EDIT is defined in core.lisp, before the rule modules that build edits.
-
 (defparameter *fix-max-passes* 10)
-
-;;; ------------------------------------------------------------ edit rendering
 
 (defun one-line (s)
   (substitute #\Space #\Newline
@@ -42,12 +18,6 @@ delimiter past a datum, so a node's END can sit past the token on the next line.
                      (member (char src (1- e)) '(#\Space #\Tab #\Newline #\Return #\Page)))
           do (decf e))
     e))
-
-;;; ------------------------------------------------------------------ fix (a)
-;;; Delete a (declare (ignore X)) whose X the body then READS as a variable.
-;;; The declaration is a lie; dropping it changes nothing a compiler would do
-;;; with correct code. The rule's own predicate is reused, so the fix and the
-;;; finding can never disagree.
 
 (defun false-ignore-edits (model)
   (let ((edits nil))
@@ -66,7 +36,6 @@ delimiter past a datum, so a node's END can sit past the token on the next line.
                         bad)))))
           (let ((specs (cdr (node-items node))))
             (cond
-              ;; every clause of the declaration is false: drop the DECLARE
               ((and bad specs (= (length bad) (length specs)))
                (setf edits
                      (cons (make-edit :path (file-model-path model) :line (node-line node)
@@ -76,22 +45,6 @@ delimiter past a datum, so a node's END can sit past the token on the next line.
                            edits)))
               (bad (setf edits (append bad edits))))))))
     edits))
-
-;;; ------------------------------------------------------------------ fix (b)
-;;; internal-symbol-leak: narrow PKG::SYM to PKG:SYM. The rewrite is sound only
-;;; when SYM really is external in PKG, and the fix can prove that ONLY from a
-;;; DEFPACKAGE in the analysed set whose :export clause ALREADY names SYM. The
-;;; original two-site version also appended the export; that is what broke slope:
-;;; the DEFPACKAGE it edited was a generated copy (src/ash.lisp, installed by the
-;;; project's flake), so the rewrite manufactured an external the real ASH
-;;; package never declared, and the build read `ash:*builtins*` as a package
-;;; error. An export the fix itself adds is not proof, so the fix never adds one.
-;;; A reference whose package is absent from the set, or whose symbol is not
-;;; already exported, is REFUSED (recorded, report-only).
-;;;
-;;; RESOLVE CHECK: every surviving narrowing is re-read from the defining file's
-;;; source and the symbol confirmed external there; if it cannot be confirmed the
-;;; edit is dropped and the refusal recorded.
 
 (defvar *leak-skip-packages*
   '("CL" "COMMON-LISP" "CL-USER" "KEYWORD" "LINTSP"))
@@ -157,7 +110,7 @@ exports the symbol, and a re-read of the defining source confirms it."
                     ((or (string= pkg (or own ""))
                          (member pkg *leak-skip-packages* :test #'string=)
                          (and (>= (length pkg) 3) (string= (subseq pkg 0 3) "SB-")))
-                     nil)                     ; not a cross-project leak
+                     nil)
                     ((null set)
                      (record-fix-refusal path (node-line node) "internal-symbol-leak"
                        (format nil "no DEFPACKAGE for ~A in the analysed set, so ~A cannot be proved external"
@@ -169,7 +122,6 @@ exports the symbol, and a re-read of the defining source confirms it."
                     (t
                      (let ((e (leak-narrow-edit m node pos raw)))
                        (when e (push (list e pkg sym) cands))))))))))))
-    ;; RESOLVE CHECK: re-read the defining source and confirm, or refuse.
     (let ((kept nil))
       (dolist (c (nreverse cands))
         (destructuring-bind (e pkg sym) c
@@ -179,15 +131,6 @@ exports the symbol, and a re-read of the defining source confirms it."
                 (format nil "resolve check failed: a fresh read of the DEFPACKAGE source does not show ~A exported from ~A"
                         sym pkg)))))
       (nreverse kept))))
-;;; ------------------------------------------------------------------ fix (c)
-;;; Delete an unused LET/LET* binding, but only when dropping the binding cannot
-;;; drop an effect. Two guards: the init form must be a literal, a quoted form,
-;;; or a plain symbol (no call, no side effect), and the NAME must be a plain
-;;; unqualified lexical name that nothing in the analysed set declares special —
-;;; a special variable's binding IS the effect a caller's dynamic read depends
-;;; on, so (let ((yason:true t)) (yason:parse ...)) must never be touched. A
-;;; lone binding is left alone too: deleting it would leave an empty (let ()).
-;;; Everything refused here is still reported by unused-binding.
 
 (defun side-effect-free-p (form)
   (cond ((consp form) (equal (form-symbol-name (car form)) "QUOTE"))
@@ -232,8 +175,6 @@ MODELS declares."
                           do (let* ((name (symbol-name (first b)))
                                     (name-node (if (eq (node-kind bn) :symbol)
                                                    bn (first (node-items bn))))
-                                    ;; a package-qualified binding (yason:true) is
-                                    ;; not a lexical name we can reason about
                                     (qualified (and name-node
                                                     (search ":" (or (node-raw name-node) ""))))
                                     (init (second b)))
@@ -253,8 +194,6 @@ MODELS declares."
                                        edits)))))))))))
     edits))
 
-;;; ------------------------------------------------------------------ the pass
-
 (defun collect-fix-edits (models &optional order)
   (let ((edits (leak-edits models))
         (specials (specials-of models)))
@@ -270,8 +209,6 @@ text on that same line: no `;` line comment and no string left open. Joining the
 line's closing parent onto such a tail is safe; joining it onto a comment or a
 string would swallow the parent."
   (let ((i (1- s)) (in-string nil) (ok t))
-    ;; I starts on the newline that ends the previous line; the scan runs from
-    ;; there back to that line's start.
     (loop
       (when (<= i 0) (return))
       (decf i)
@@ -316,7 +253,6 @@ accepted edit never moves a lower one."
       (if (and limit (> (edit-end e) limit))
           (push e refused)
           (progn (push e accepted) (setf limit (edit-start e)))))
-    ;; ACCEPTED came out of a descending walk, so it is already ascending.
     (let ((out src))
       (dolist (e (reverse accepted))
         (let ((s (edit-start e)) (en (edit-end e)))

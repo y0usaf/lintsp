@@ -1,30 +1,5 @@
-;;;; lintsp — HOUSE-POLICY family: the user's own written Lisp conventions,
-;;;; encoded as a data table rather than an if-chain.
-;;;;
-;;;; The policy source is dev/sandbox/autolith/AGENTS.md and
-;;;; dev/maintaining/autolith-clinedi-fix/AGENTS.md, section "Common Lisp
-;;;; Style":
-;;;;   - "Do not use defconstant or define-constant."
-;;;;   - "Functions and methods with four or more parameters use keyword
-;;;;      arguments."
-;;;;   - "Prefer first and rest over car and cdr in application code."
-;;;;   - "Quote keywords used as data. Whenever a keyword value directly follows
-;;;;      a keyword-argument name, in a call, an evaluated plist, or a defclass
-;;;;      :initform, quote the value, for example :status ':durable. Never quote
-;;;;      keywords in unevaluated syntax positions: defclass :initarg names,
-;;;;      case clause keys, member type specifiers, quoted configuration data,
-;;;;      and macro metadata the macro quotes itself."
-;;;;
-;;;; Every row is (a plist): name, matcher, severity, default, fix, opt-out,
-;;;; message. The engine has one matcher per KIND (call-heads, lambda-arity,
-;;;; docstring, keyword-quoting value, keyword-quoting unevaluated), and two
-;;;; rows share a matcher; heads, names, severities, thresholds, messages and
-;;;; the per-path opt-out live in the table. Tune a project by editing
-;;;; .lintsprc, not by editing this engine.
 
 (in-package #:lintsp)
-
-;;; ------------------------------------------------------------- the data table
 
 (defparameter *house-policy*
   (list
@@ -59,12 +34,6 @@
          :message "~A is quoted in the unevaluated ~A position; the project's style never quotes keywords there"
          :description "a keyword quoted in an unevaluated syntax position the project's style names: a defclass :initarg value, or a case clause key (not auto-fixed; member type specifiers and quoted configuration data are NOT detected because a reader cannot tell them from a legitimate MEMBER call or a quoted list)")))
 
-;;; --------------------------------------------------------- per-run settings
-;;; A .lintsprc table overrides the table without touching it: enable/disable
-;;; select rows, threshold tunes a numeric row, opt-out adds a glob a row
-;;; skips. Read from the current directory and beside each analysed path, the
-;;; same way .lintspignore is.
-
 (defstruct policy-settings limits optout)
 
 (defvar *policy-settings* nil)
@@ -73,11 +42,6 @@
   (or *policy-settings*
       (setf *policy-settings* (make-policy-settings :limits (make-hash-table :test #'equal)
                                                     :optout (make-hash-table :test #'equal)))))
-
-;;; The .lintsprc reader and the token grammar live in cli.lisp, beside the
-;;; OPTS structure they fill; see READ-RC-FILE / APPLY-POLICY-RC there.
-
-;;; ------------------------------------------------------------------ helpers
 
 (defun policy-row (name)
   (find name *house-policy* :key (lambda (r) (getf r :name)) :test #'string=))
@@ -123,8 +87,6 @@ lambda-list keyword. A (var init) pair is optional, so it is not counted."
           (if (char= (char nm 0) #\&) (return) (incf n)))))
     n))
 
-;;; -------------------------------------------------------------- the matchers
-
 (defun match-call-heads (row node model ctx out)
   (declare (ignore ctx))
   (let ((h (node-head node)))
@@ -149,17 +111,6 @@ lambda-list keyword. A (var init) pair is optional, so it is not counted."
                                (format nil (getf row :message)
                                        (string-downcase (node-head node)) (definer-name node) n))
               out)))))
-
-;;; Documentation strings are dead weight here, so the rule finds every one and
-;;; `fix` deletes it. A string is a documentation string only where Common Lisp
-;;; gives it that role: the form after the lambda list of a function-like
-;;; definer, the form after the slot list of a class-like one, the third
-;;; argument of a DEFVAR/DEFPARAMETER, or a (:documentation ...) option (with
-;;; the slot spelling :documentation "..." handled too). Deleting one is
-;;; provably safe everywhere except a function body that is the string alone:
-;;; a bodyless DEFUN returns NIL, so that site is reported and the fix is
-;;; refused. Some definers have no body at all (DEFCLASS, DEFGENERIC,
-;;; DEFINE-CONDITION), so their docstring is never the return value.
 
 (defparameter *option-docstring-definers* '("DEFCLASS" "DEFGENERIC" "DEFINE-CONDITION")
   "Definers whose documentation may also be a (:documentation ...) option or a
@@ -211,8 +162,6 @@ the text to delete spans node FIRST through node LAST, and ONLY-BODY-P says the
 deletion would change the definition's return value."
   (let ((h (node-head node)) (items (node-items node)) (sites nil))
     (if (member h '("DEFVAR" "DEFPARAMETER") :test #'string=)
-        ;; (defvar name value "doc"): the string can only be the doc argument
-        ;; here, and dropping it leaves the value untouched.
         (let ((d (nth 3 items)))
           (when (and d (eq (node-kind d) :string))
             (push (list d d nil) sites)))
@@ -274,23 +223,6 @@ CHECK emits these, and the fix applies their edits, so the two cannot disagree."
 
 (defun match-docstring (row node model ctx out)
   (emit-proposals (propose-docstring row model node ctx) model out))
-
-;;; A keyword in an EVALUATED keyword-value position self-evaluates, so :X and
-;;; ':X are the same value there. The fix inserts one ' immediately before the
-;;; keyword token, covering exactly the token span. The finding and its edit are
-;;; built together (KW-PROPOSAL), so an edit can only exist where the rule
-;;; reports, and never in the positions the rule excludes (CL heads, macros,
-;;; unevaluated syntax).
-;;;
-;;; An edit needs more than a finding: it needs the position to be evaluated.
-;;; `(sb-alien:define-alien-routine ("x" %x) int ((cwd (c-string :external-format
-;;; :utf-8))))` shows why a bare symbol head is not proof enough - `c-string` is a
-;;; type specifier there, and quoting its `:utf-8` turns a type into the list
-;;; (quote :utf-8), which SBCL rejects. So the fix applies only where the head is
-;;; an unqualified symbol the ANALYSED SET defines as a function: that is the one
-;;; case the reader can prove the arguments are evaluated. Every other head is
-;;; reported and left alone, and the alien/FFI definition forms, whose contents
-;;; are all type syntax, are not even reported.
 
 (defparameter *unevaluated-tree-heads*
   '("DEFINE-ALIEN-ROUTINE" "DEFINE-ALIEN-TYPE" "DEFINE-ALIEN-VARIABLE" "DEFINE-ALIEN-CALLABLE"
@@ -410,24 +342,16 @@ CHECK emits these, and the fix applies their edits, so the two cannot disagree."
                (not (gethash node (fm-unevaluated-nodes model))))
       (let ((macros (ctx-macro-names ctx)))
         (cond
-          ;; a slot definition: option names live at odd positions. Flag the
-          ;; VALUE of :initform / :default-initargs only; :initarg is a name.
           ((and (symbolp (car form)) (not (keywordp (car form)))
                 (keyword-node (second (node-items node)))
                 (member (keyword-node-name (second (node-items node)))
                         *slot-option-keywords* :test #'string=))
            (propose-slot-options row node model (not (call-head-macro-p h macros))))
-          ;; a keyword-headed option form: the value of :initform or
-          ;; :default-initargs is evaluated.
           ((and (keywordp (car form)) (member h '("INITFORM" "DEFAULT-INITARGS") :test #'string=))
            (if (string= h "INITFORM")
                (loop for v in (cdr (node-items node))
                      append (propose-kw-value row v ":initform" model))
                (propose-keyword-run row (node-items node) model)))
-          ;; a call: a plain operator that is not a CL builtin, a macro (whose
-          ;; keyword metadata it may quote itself), or unevaluated syntax. Only a
-          ;; head the analysed set defines as a function proves its arguments are
-          ;; evaluated; every other head is reported without the fix.
           ((and (symbolp (car form)) (not (keywordp (car form)))
                 (not (cl-name-p h))
                 (not (member h *unevaluated-op-heads* :test #'string=))
@@ -447,7 +371,6 @@ CHECK emits these, and the fix applies their edits, so the two cannot disagree."
   (let ((h (node-head node)))
     (when h
       (cond
-        ;; (:initarg ':foo) — the initarg name is unevaluated; the quote is wrong.
         ((string= h "INITARG")
          (dolist (a (cdr (node-items node)))
            (let ((k (quote-keyword-node a)))
@@ -457,7 +380,6 @@ CHECK emits these, and the fix applies their edits, so the two cannot disagree."
                                       (format nil (getf row :message) (node-text (file-model-src model) k)
                                               ":initarg"))
                      out)))))
-        ;; case-family clause keys are unevaluated; ':foo as a key is wrong.
         ((member h '("CASE" "ECASE" "CCASE" "TYPECASE" "ETYPECASE") :test #'string=)
          (dolist (clause (cddr (node-items node)))
            (when (eq (node-kind clause) :list)
@@ -476,8 +398,6 @@ CHECK emits these, and the fix applies their edits, so the two cannot disagree."
                                      (node-text (file-model-src model) k) "case clause key"))
             out))))
 
-;;; ------------------------------------------------------------------ engine
-
 (defun policy-check-rule (name model ctx out)
   (let* ((row (policy-row name))
          (fn (and row (case (getf row :matcher)
@@ -490,8 +410,6 @@ CHECK emits these, and the fix applies their edits, so the two cannot disagree."
       (dolist (node (fm-list-nodes model))
         (handler-case (funcall fn row node model ctx out)
           (error () nil))))))
-
-;;; --------------------------------------------------------------- fix (carcdr)
 
 (defun policy-fix-edits (models)
   "The carcdr rename: replace the operator token CAR/CDR by FIRST/REST. The two
@@ -515,15 +433,6 @@ are the same function in Common Lisp, so the rename is provably a no-op."
                             edits))))))))))
     edits))
 
-;;; ---------------------------------------------------- fix (keyword-quoting)
-;;; Insert ' before a keyword in an evaluated keyword-value position. The edits
-;;; come from the rule's own proposal function - the same one CHECK emits from -
-;;; with the macro table built from the analysed set, exactly as the SIMPLIFICATION
-;;; fixes do. A keyword self-evaluates, so the quote is value-preserving where the
-;;; rule reports AND the head is a function the analysed set defines; the function
-;;; index is what proves that, exactly as CHECK's context does. Every other
-;;; position yields a proposal with no edit and is therefore never rewritten.
-
 (defun policy-kw-quote-fix-edits (models)
   (let ((row (policy-row "keyword-quoting")) (edits nil))
     (when (getf row :fix)
@@ -536,14 +445,6 @@ are the same function in Common Lisp, so the rename is provably a no-op."
                                   edits)))))))
     edits))
 
-;;; --------------------------------------------------------------- fix (docstring)
-;;; Delete each documentation string the rule reports, and nothing else: a
-;;; DEFVAR/DEFPARAMETER keeps its value argument, a slot keeps its other
-;;; options, a class keeps its options. The edits come from the rule's own
-;;; proposal function - the same one CHECK emits from - so a finding and its
-;;; rewrite cannot disagree, and a site the rule refuses (the only body form)
-;;; contributes none.
-
 (defun policy-docstring-fix-edits (models)
   (let ((row (policy-row "docstring")) (edits nil))
     (when (getf row :fix)
@@ -554,11 +455,6 @@ are the same function in Common Lisp, so the rename is provably a no-op."
                                 edits))))))
     edits))
 
-;;; ----------------------------------------------------------- rule registry
-
-;; defrule is a macro, so the table cannot drive it directly; the constructor is
-;; called in a loop. The table is still the single source of each row's name,
-;; severity, default and description.
 (dolist (row *house-policy*)
   (let ((r (make-rule :name (getf row :name) :scope :file
                       :severity (getf row :severity) :default (getf row :default)
